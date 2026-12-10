@@ -23,7 +23,12 @@ const (
 // Config configures the Laravel for Go fulfillment package.
 type Config struct {
 	// GitHubFulfillmentToken is the fallback server PAT (env: GITHUB_FULFILLMENT_TOKEN).
+	// Only used for targets whose owner/org is listed in AllowedServerTokenOwners.
 	GitHubFulfillmentToken string
+	// AllowedServerTokenOwners restricts GitHubFulfillmentToken to explicitly allowlisted
+	// GitHub owner/org names (env: GITHUB_FULFILLMENT_ALLOWED_OWNERS, comma-separated).
+	// Empty list fails closed so seller-configured repos cannot escalate to the server token.
+	AllowedServerTokenOwners []string
 	// GitHubAPIBaseURL optionally overrides https://api.github.com.
 	GitHubAPIBaseURL string
 	// DiscordBotToken configures the Discord REST API v10 client (env: DISCORD_BOT_TOKEN).
@@ -74,8 +79,9 @@ func New(configure ...func(*Config)) *Package {
 func (p *Package) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
-		GitHubFulfillmentToken: env.String("GITHUB_FULFILLMENT_TOKEN", ""),
-		GitHubAPIBaseURL:       env.String("GITHUB_API_BASE_URL", ""),
+		GitHubFulfillmentToken:   env.String("GITHUB_FULFILLMENT_TOKEN", ""),
+		AllowedServerTokenOwners: parseCommaList(env.String("GITHUB_FULFILLMENT_ALLOWED_OWNERS", "")),
+		GitHubAPIBaseURL:         env.String("GITHUB_API_BASE_URL", ""),
 		DiscordBotToken:        env.String("DISCORD_BOT_TOKEN", ""),
 		DiscordAPIBaseURL:      env.String("DISCORD_API_BASE_URL", ""),
 		Claim: ClaimConfig{
@@ -120,14 +126,15 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		HTTPClient: hc,
 	}
 	eng := &Engine{
-		GitHub:            gh,
-		Discord:           disc,
-		LicenseStore:      licStore,
-		Credentials:       cfg.Credentials,
-		Entitlements:      cfg.Entitlements,
-		FulfillmentToken:  cfg.GitHubFulfillmentToken,
-		HTTPClient:        hc,
-		OnDeliveryFailure: cfg.OnDeliveryFailure,
+		GitHub:                   gh,
+		Discord:                  disc,
+		LicenseStore:             licStore,
+		Credentials:              cfg.Credentials,
+		Entitlements:             cfg.Entitlements,
+		FulfillmentToken:         cfg.GitHubFulfillmentToken,
+		AllowedServerTokenOwners: cfg.AllowedServerTokenOwners,
+		HTTPClient:               hc,
+		OnDeliveryFailure:        cfg.OnDeliveryFailure,
 	}
 
 	p.cfg = cfg
@@ -219,4 +226,18 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }

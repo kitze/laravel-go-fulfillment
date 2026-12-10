@@ -265,6 +265,9 @@ func ValidateRepoBenefitConfig(raw json.RawMessage) ConfigValidationResult {
 			if strings.Contains(owner, "/") {
 				errs = append(errs, fmt.Sprintf(`repos[%d]: Owner "%s" contains /. Use separate owner and repo fields.`, i, owner))
 			}
+			if owner == "." || owner == ".." || strings.ContainsAny(owner, "\\?#\r\n") {
+				errs = append(errs, fmt.Sprintf(`repos[%d]: Owner "%s" contains invalid path characters.`, i, owner))
+			}
 		}
 
 		repoStr, _ := r["repo"].(string)
@@ -298,6 +301,9 @@ func ValidateRepoBenefitConfig(raw json.RawMessage) ConfigValidationResult {
 			}
 			if strings.Contains(repoStr, "/") {
 				errs = append(errs, fmt.Sprintf(`repos[%d]: Repo name "%s" contains /. Use only the repository name, not owner/repo.`, i, repoStr))
+			}
+			if repoStr == "." || repoStr == ".." || strings.ContainsAny(repoStr, "\\?#\r\n") {
+				errs = append(errs, fmt.Sprintf(`repos[%d]: Repo name "%s" contains invalid path characters.`, i, repoStr))
 			}
 			if strings.Contains(repoStr, " ") {
 				warns = append(warns, fmt.Sprintf(`repos[%d]: Repo name "%s" contains spaces. GitHub repo names usually don't have spaces.`, i, repoStr))

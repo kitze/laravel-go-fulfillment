@@ -96,6 +96,7 @@ func TestGitHubPreflightRepoOrgInvitesAndSharedSeatProtection(t *testing.T) {
 	eng := fulfillment.NewEngine()
 	eng.GitHub = &fulfillment.GitHubClient{APIBaseURL: ghSrv.URL, HTTPClient: ghSrv.Client()}
 	eng.FulfillmentToken = "pat_with_org_admin"
+	eng.AllowedServerTokenOwners = []string{"kitze", "kitze-org"}
 	eng.Credentials = fulfillment.CredentialProviderFunc(func(_ context.Context, _ string) ([]fulfillment.CredentialCandidate, error) {
 		return []fulfillment.CredentialCandidate{
 			{Source: "seller-oauth", Token: "oauth_no_org"},
@@ -479,13 +480,14 @@ func TestClaimTokensTwoPhaseForUpdateConcurrencyAndLaravelPackage(t *testing.T) 
 	)
 
 	env := config.NewEnv(map[string]string{
-		"APP_ENV":                  "testing",
-		"APP_KEY":                  "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		"APP_URL":                  "https://perkz.to",
-		"SESSION_DRIVER":           "memory",
-		"CACHE_STORE":              "memory",
-		"GITHUB_FULFILLMENT_TOKEN": "ghp_server_token",
-		"FULFILLMENT_CLAIM_SECRET": secret,
+		"APP_ENV":                           "testing",
+		"APP_KEY":                           "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"APP_URL":                           "https://perkz.to",
+		"SESSION_DRIVER":                    "memory",
+		"CACHE_STORE":                       "memory",
+		"GITHUB_FULFILLMENT_TOKEN":          "ghp_server_token",
+		"GITHUB_FULFILLMENT_ALLOWED_OWNERS": "kitze",
+		"FULFILLMENT_CLAIM_SECRET":          secret,
 	})
 
 	pkg := fulfillment.New(func(c *fulfillment.Config) {
@@ -665,5 +667,153 @@ func TestStaleInviteRefreshRetryBackoffAndPoolLifecycle(t *testing.T) {
 	st2, _ := store.PoolStats(ctx, "b1")
 	if st2.Available != 2 || st2.Assigned != 0 {
 		t.Fatalf("stats after reset = %+v", st2)
+	}
+}
+
+func TestHashClientIPFailClosedAndServerTokenOwnerAllowlist(t *testing.T) {
+	t.Parallel()
+
+	// H5a: HashClientIP fails closed ("") when secret or IP is empty.
+	if got := fulfillment.HashClientIP("203.0.113.5", ""); got != "" {
+		t.Fatalf("expected empty hash for empty secret, got %q", got)
+	}
+	if got := fulfillment.HashClientIP("203.0.113.5", "   "); got != "" {
+		t.Fatalf("expected empty hash for whitespace secret, got %q", got)
+	}
+	if got := fulfillment.HashClientIP("", "real-secret"); got != "" {
+		t.Fatalf("expected empty hash for empty IP, got %q", got)
+	}
+	h := fulfillment.HashClientIP("203.0.113.5", "real-secret")
+	if !strings.HasPrefix(h, "hmac:") || len(h) != len("hmac:")+32 {
+		t.Fatalf("unexpected valid HashClientIP output: %q", h)
+	}
+
+	// H5b: Server-wide GITHUB_FULFILLMENT_TOKEN must ONLY be used for allowlisted owners/orgs.
+	var mu sync.Mutex
+	var usedTokens []string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		mu.Lock()
+		usedTokens = append(usedTokens, tok+":"+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("X-OAuth-Scopes", "repo, admin:org")
+		_ = json.NewEncoder(w).Encode(map[string]any{"permissions": map[string]bool{"admin": true}})
+	}))
+	defer ghSrv.Close()
+
+	eng := fulfillment.NewEngine()
+	eng.GitHub = &fulfillment.GitHubClient{APIBaseURL: ghSrv.URL, HTTPClient: ghSrv.Client()}
+	eng.FulfillmentToken = "ghp_privileged_server_pat"
+
+	ctx := context.Background()
+	targetKitze := []fulfillment.NormalizedGitHubTarget{{Kind: "repo", Owner: "kitze", Repo: "secret-app"}}
+	targetOther := []fulfillment.NormalizedGitHubTarget{{Kind: "repo", Owner: "victim-org", Repo: "crown-jewels"}}
+	targetMixed := []fulfillment.NormalizedGitHubTarget{
+		{Kind: "repo", Owner: "kitze", Repo: "ok-app"},
+		{Kind: "repo", Owner: "victim-org", Repo: "crown-jewels"},
+	}
+
+	// 1. Empty AllowedServerTokenOwners -> fails closed for ALL repos (never calls GitHub with server token!).
+	if tok, _, errMsg := eng.ResolveRepoAdminCredential(ctx, fulfillment.FulfillmentContext{}, targetKitze); tok != "" || errMsg == "" {
+		t.Fatalf("expected fail-closed with empty allowlist, got tok=%q err=%q", tok, errMsg)
+	}
+	if tok, _, errMsg := eng.ResolveRepoAdminCredential(ctx, fulfillment.FulfillmentContext{FulfillmentToken: "ghp_ctx_server"}, targetKitze); tok != "" || errMsg == "" {
+		t.Fatalf("expected fail-closed for fctx.FulfillmentToken with empty allowlist, got tok=%q err=%q", tok, errMsg)
+	}
+	mu.Lock()
+	if len(usedTokens) != 0 {
+		t.Fatalf("server token must never be sent when allowlist is empty, saw %v", usedTokens)
+	}
+	mu.Unlock()
+
+	// 2. Allowlist ["kitze"] -> allows "kitze" (case-insensitive), blocks "victim-org" and mixed targets!
+	eng.AllowedServerTokenOwners = []string{"Kitze"}
+	if tok, src, errMsg := eng.ResolveRepoAdminCredential(ctx, fulfillment.FulfillmentContext{}, targetKitze); tok != "ghp_privileged_server_pat" || src != "fulfillment-token" || errMsg != "" {
+		t.Fatalf("expected allowlisted owner to use server token, got tok=%q src=%q err=%q", tok, src, errMsg)
+	}
+	if tok, _, errMsg := eng.ResolveRepoAdminCredential(ctx, fulfillment.FulfillmentContext{}, targetOther); tok != "" || errMsg == "" {
+		t.Fatalf("expected non-allowlisted owner to be blocked, got tok=%q err=%q", tok, errMsg)
+	}
+	if tok, _, errMsg := eng.ResolveRepoAdminCredential(ctx, fulfillment.FulfillmentContext{}, targetMixed); tok != "" || errMsg == "" {
+		t.Fatalf("expected mixed target with unallowlisted owner to be blocked, got tok=%q err=%q", tok, errMsg)
+	}
+
+	// 3. Explicit seller token (fctx.GitHubAccessToken) still works for non-allowlisted owners.
+	if tok, src, errMsg := eng.ResolveRepoAdminCredential(ctx, fulfillment.FulfillmentContext{GitHubAccessToken: "seller_oauth_tok"}, targetOther); tok != "seller_oauth_tok" || src != "context" || errMsg != "" {
+		t.Fatalf("expected seller context token to work for non-allowlisted owner, got tok=%q src=%q err=%q", tok, src, errMsg)
+	}
+}
+
+func TestGitHubPathEscapingAndRefulfillmentPreservesDownloadCount(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var escapedPaths []string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		escapedPaths = append(escapedPaths, r.URL.EscapedPath())
+		mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ghSrv.Close()
+
+	gh := &fulfillment.GitHubClient{APIBaseURL: ghSrv.URL, HTTPClient: ghSrv.Client()}
+	ctx := context.Background()
+
+	// M6: Path traversal / slash / query injection segments rejected without hitting GitHub API!
+	for _, bad := range []string{"..", ".", "a/b", `a\b`, "a?b=1", "a#frag", ""} {
+		if _, err := gh.CheckRepoAdmin(ctx, "tok", bad, "repo"); err == nil {
+			t.Fatalf("expected CheckRepoAdmin to reject bad owner %q", bad)
+		}
+		if _, err := gh.CheckRepoAdmin(ctx, "tok", "owner", bad); err == nil {
+			t.Fatalf("expected CheckRepoAdmin to reject bad repo %q", bad)
+		}
+		if _, err := gh.CheckOrgAdmin(ctx, "tok", bad); err == nil {
+			t.Fatalf("expected CheckOrgAdmin to reject bad org %q", bad)
+		}
+	}
+	mu.Lock()
+	if len(escapedPaths) != 0 {
+		t.Fatalf("forbidden segments must not send HTTP requests, saw %v", escapedPaths)
+	}
+	mu.Unlock()
+
+	// Allowed segment with special char (space / %) is properly url.PathEscape-d!
+	_, _ = gh.CheckRepoAdmin(ctx, "tok", "kitze org", "repo%name")
+	mu.Lock()
+	if len(escapedPaths) != 1 || escapedPaths[0] != "/repos/kitze%20org/repo%25name" {
+		t.Fatalf("expected escaped GitHub path, got %v", escapedPaths)
+	}
+	mu.Unlock()
+
+	// L3: Refulfillment of BenefitTypeDownload preserves DownloadCount, FulfilledAt, and LastDownloadAt!
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(2 * time.Hour)
+	eng := fulfillment.NewEngine()
+	eng.Now = func() time.Time { return t1 }
+
+	priorFulfilled := t0.Format(time.RFC3339Nano)
+	priorLastDL := t0.Add(time.Hour).Format(time.RFC3339Nano)
+	priorJSON, _ := json.Marshal(fulfillment.DownloadFulfillmentData{
+		Type:           fulfillment.BenefitTypeDownload,
+		FulfilledAt:    priorFulfilled,
+		DownloadCount:  4,
+		LastDownloadAt: priorLastDL,
+	})
+	grant := fulfillment.GrantRecord{
+		ID:              "g_dl_refulfill",
+		BenefitType:     fulfillment.BenefitTypeDownload,
+		FulfillmentData: priorJSON,
+	}
+	res := eng.FulfillBenefit(ctx, grant, fulfillment.FulfillmentContext{})
+	if !res.Success {
+		t.Fatalf("refulfill download failed: %+v", res)
+	}
+	dlData, ok := res.Data.(fulfillment.DownloadFulfillmentData)
+	if !ok {
+		t.Fatalf("unexpected data type: %T", res.Data)
+	}
+	if dlData.DownloadCount != 4 || dlData.FulfilledAt != priorFulfilled || dlData.LastDownloadAt != priorLastDL {
+		t.Fatalf("refulfillment did not preserve download count/timestamps: %+v", dlData)
 	}
 }

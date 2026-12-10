@@ -16,15 +16,16 @@ import (
 // Engine executes digital benefit delivery, revocation (with live GitHub
 // credential preflight and shared-seat protection), and license validation/activation.
 type Engine struct {
-	GitHub            *GitHubClient
-	Discord           *DiscordClient
-	LicenseStore      LicenseKeyStore
-	Credentials       CredentialProvider
-	Entitlements      EntitlementSource
-	FulfillmentToken  string
-	HTTPClient        *http.Client
-	Now               func() time.Time
-	OnDeliveryFailure func(ctx context.Context, ev DeliveryFailureEvent)
+	GitHub                   *GitHubClient
+	Discord                  *DiscordClient
+	LicenseStore             LicenseKeyStore
+	Credentials              CredentialProvider
+	Entitlements             EntitlementSource
+	FulfillmentToken         string
+	AllowedServerTokenOwners []string
+	HTTPClient               *http.Client
+	Now                      func() time.Time
+	OnDeliveryFailure        func(ctx context.Context, ev DeliveryFailureEvent)
 }
 
 // NewEngine constructs an Engine with default GitHub, Discord, and in-memory license stores.
@@ -59,7 +60,29 @@ func (e *Engine) githubClient() *GitHubClient {
 	return &GitHubClient{HTTPClient: e.httpClient()}
 }
 
-func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentContext) []CredentialCandidate {
+func (e *Engine) serverTokenAllowedForTargets(targets []NormalizedGitHubTarget) bool {
+	if len(targets) == 0 || len(e.AllowedServerTokenOwners) == 0 {
+		return false
+	}
+	allowed := make(map[string]bool, len(e.AllowedServerTokenOwners))
+	for _, owner := range e.AllowedServerTokenOwners {
+		if norm := strings.ToLower(strings.TrimSpace(owner)); norm != "" {
+			allowed[norm] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		owner := strings.ToLower(strings.TrimSpace(t.Owner))
+		if owner == "" || !allowed[owner] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentContext, targets []NormalizedGitHubTarget) []CredentialCandidate {
 	var out []CredentialCandidate
 	add := func(src, tok string) {
 		tok = strings.TrimSpace(tok)
@@ -86,21 +109,24 @@ func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentC
 			}
 		}
 	}
-	serverTok := fctx.FulfillmentToken
-	if strings.TrimSpace(serverTok) == "" {
-		serverTok = e.FulfillmentToken
+	if e.serverTokenAllowedForTargets(targets) {
+		serverTok := fctx.FulfillmentToken
+		if strings.TrimSpace(serverTok) == "" {
+			serverTok = e.FulfillmentToken
+		}
+		add("fulfillment-token", serverTok)
 	}
-	add("fulfillment-token", serverTok)
 	return out
 }
 
 // ResolveRepoAdminCredential runs a live GitHub admin preflight check across
 // candidate tokens (explicit context token -> seller OAuth credentials ->
-// server GITHUB_FULFILLMENT_TOKEN) for every unique repo and organization target.
+// server GITHUB_FULFILLMENT_TOKEN when all target owners are in AllowedServerTokenOwners)
+// for every unique repo and organization target.
 func (e *Engine) ResolveRepoAdminCredential(ctx context.Context, fctx FulfillmentContext, targets []NormalizedGitHubTarget) (token string, source string, errMsg string) {
-	candidates := e.listCredentialCandidates(ctx, fctx)
+	candidates := e.listCredentialCandidates(ctx, fctx, targets)
 	if len(candidates) == 0 {
-		return "", "", "No seller GitHub credential: seller must connect GitHub or GITHUB_FULFILLMENT_TOKEN must be set"
+		return "", "", "No seller GitHub credential: seller must connect GitHub or configure an allowed owner for GITHUB_FULFILLMENT_TOKEN"
 	}
 
 	seen := make(map[string]bool)
@@ -191,13 +217,25 @@ func (e *Engine) FulfillBenefit(ctx context.Context, grant GrantRecord, fctx Ful
 		return e.fulfillLicenseKey(ctx, grant, cfg)
 
 	case BenefitTypeDownload:
+		data := DownloadFulfillmentData{
+			Type:          BenefitTypeDownload,
+			FulfilledAt:   e.nowTime().Format(time.RFC3339Nano),
+			DownloadCount: 0,
+		}
+		if prev := ReadDownloadFulfillment(grant.FulfillmentData); prev != nil {
+			if strings.TrimSpace(prev.FulfilledAt) != "" {
+				data.FulfilledAt = prev.FulfilledAt
+			}
+			if prev.DownloadCount > 0 {
+				data.DownloadCount = prev.DownloadCount
+			}
+			if strings.TrimSpace(prev.LastDownloadAt) != "" {
+				data.LastDownloadAt = prev.LastDownloadAt
+			}
+		}
 		return FulfillmentResult{
 			Success: true,
-			Data: DownloadFulfillmentData{
-				Type:          BenefitTypeDownload,
-				FulfilledAt:   e.nowTime().Format(time.RFC3339Nano),
-				DownloadCount: 0,
-			},
+			Data:    data,
 		}
 
 	case BenefitTypeText:

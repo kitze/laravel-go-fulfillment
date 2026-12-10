@@ -185,9 +185,28 @@ type RepoAdminCheckResult struct {
 	Detail string
 }
 
+func escapeGitHubSegment(field, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "", fmt.Errorf("fulfillment: invalid GitHub %s segment %q", field, raw)
+	}
+	if strings.ContainsAny(trimmed, "/\\?#\r\n") {
+		return "", fmt.Errorf("fulfillment: GitHub %s segment %q contains forbidden path characters", field, raw)
+	}
+	return url.PathEscape(trimmed), nil
+}
+
 // CheckRepoAdmin verifies via GET /repos/{owner}/{repo} that token has permissions.admin == true.
 func (g *GitHubClient) CheckRepoAdmin(ctx context.Context, token, owner, repo string) (RepoAdminCheckResult, error) {
-	path := fmt.Sprintf("/repos/%s/%s", url.PathEscape(owner), url.PathEscape(repo))
+	escOwner, err := escapeGitHubSegment("owner", owner)
+	if err != nil {
+		return RepoAdminCheckResult{}, err
+	}
+	escRepo, err := escapeGitHubSegment("repo", repo)
+	if err != nil {
+		return RepoAdminCheckResult{}, err
+	}
+	path := fmt.Sprintf("/repos/%s/%s", escOwner, escRepo)
 	status, hdr, body, err := g.do(ctx, http.MethodGet, path, token, nil)
 	if err != nil {
 		return RepoAdminCheckResult{}, err
@@ -211,7 +230,11 @@ func (g *GitHubClient) CheckRepoAdmin(ctx context.Context, token, owner, repo st
 // CheckOrgAdmin verifies via GET /user/memberships/orgs/{org} that token belongs
 // to an active org admin AND carries the admin:org scope (when classic OAuth scopes are reported).
 func (g *GitHubClient) CheckOrgAdmin(ctx context.Context, token, org string) (RepoAdminCheckResult, error) {
-	path := fmt.Sprintf("/user/memberships/orgs/%s", url.PathEscape(org))
+	escOrg, err := escapeGitHubSegment("org", org)
+	if err != nil {
+		return RepoAdminCheckResult{}, err
+	}
+	path := fmt.Sprintf("/user/memberships/orgs/%s", escOrg)
 	status, hdr, body, err := g.do(ctx, http.MethodGet, path, token, nil)
 	if err != nil {
 		return RepoAdminCheckResult{}, err
@@ -255,7 +278,19 @@ func (g *GitHubClient) CheckOrgAdmin(ctx context.Context, token, org string) (Re
 
 // CheckRepoCollaborator returns true if username is already a collaborator (204), false on 404.
 func (g *GitHubClient) CheckRepoCollaborator(ctx context.Context, token, owner, repo, username string) (bool, error) {
-	path := fmt.Sprintf("/repos/%s/%s/collaborators/%s", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(username))
+	escOwner, err := escapeGitHubSegment("owner", owner)
+	if err != nil {
+		return false, err
+	}
+	escRepo, err := escapeGitHubSegment("repo", repo)
+	if err != nil {
+		return false, err
+	}
+	escUser, err := escapeGitHubSegment("username", username)
+	if err != nil {
+		return false, err
+	}
+	path := fmt.Sprintf("/repos/%s/%s/collaborators/%s", escOwner, escRepo, escUser)
 	status, _, body, err := g.do(ctx, http.MethodGet, path, token, nil)
 	if err != nil {
 		return false, err
@@ -275,7 +310,19 @@ func (g *GitHubClient) AddRepoCollaborator(ctx context.Context, token, owner, re
 	if permission == "" {
 		permission = "pull"
 	}
-	path := fmt.Sprintf("/repos/%s/%s/collaborators/%s", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(username))
+	escOwner, err := escapeGitHubSegment("owner", owner)
+	if err != nil {
+		return 0, err
+	}
+	escRepo, err := escapeGitHubSegment("repo", repo)
+	if err != nil {
+		return 0, err
+	}
+	escUser, err := escapeGitHubSegment("username", username)
+	if err != nil {
+		return 0, err
+	}
+	path := fmt.Sprintf("/repos/%s/%s/collaborators/%s", escOwner, escRepo, escUser)
 	status, _, body, err := g.do(ctx, http.MethodPut, path, token, map[string]string{"permission": permission})
 	if err != nil {
 		return 0, err
@@ -288,7 +335,19 @@ func (g *GitHubClient) AddRepoCollaborator(ctx context.Context, token, owner, re
 
 // RemoveRepoCollaborator removes username as collaborator AND deletes any pending repo invitations for them.
 func (g *GitHubClient) RemoveRepoCollaborator(ctx context.Context, token, owner, repo, username string) error {
-	path := fmt.Sprintf("/repos/%s/%s/collaborators/%s", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(username))
+	escOwner, err := escapeGitHubSegment("owner", owner)
+	if err != nil {
+		return err
+	}
+	escRepo, err := escapeGitHubSegment("repo", repo)
+	if err != nil {
+		return err
+	}
+	escUser, err := escapeGitHubSegment("username", username)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/repos/%s/%s/collaborators/%s", escOwner, escRepo, escUser)
 	status, _, body, err := g.do(ctx, http.MethodDelete, path, token, nil)
 	if err != nil {
 		return err
@@ -296,7 +355,7 @@ func (g *GitHubClient) RemoveRepoCollaborator(ctx context.Context, token, owner,
 	if status >= 400 && status != http.StatusNotFound {
 		return parseGitHubError(status, body)
 	}
-	invPath := fmt.Sprintf("/repos/%s/%s/invitations?per_page=100", url.PathEscape(owner), url.PathEscape(repo))
+	invPath := fmt.Sprintf("/repos/%s/%s/invitations?per_page=100", escOwner, escRepo)
 	iStatus, _, iBody, err := g.do(ctx, http.MethodGet, invPath, token, nil)
 	if err != nil {
 		return err
@@ -311,7 +370,7 @@ func (g *GitHubClient) RemoveRepoCollaborator(ctx context.Context, token, owner,
 		if json.Unmarshal(iBody, &invitations) == nil {
 			for _, inv := range invitations {
 				if inv.Invitee != nil && strings.EqualFold(inv.Invitee.Login, username) {
-					delPath := fmt.Sprintf("/repos/%s/%s/invitations/%d", url.PathEscape(owner), url.PathEscape(repo), inv.ID)
+					delPath := fmt.Sprintf("/repos/%s/%s/invitations/%d", escOwner, escRepo, inv.ID)
 					dStatus, _, dBody, dErr := g.do(ctx, http.MethodDelete, delPath, token, nil)
 					if dErr != nil {
 						return dErr
@@ -337,7 +396,15 @@ func (g *GitHubClient) InviteOrgMember(ctx context.Context, token, org, username
 	if role == "" {
 		role = "direct_member"
 	}
-	memPath := fmt.Sprintf("/orgs/%s/members/%s", url.PathEscape(org), url.PathEscape(username))
+	escOrg, err := escapeGitHubSegment("org", org)
+	if err != nil {
+		return "", 0, err
+	}
+	escUser, err := escapeGitHubSegment("username", username)
+	if err != nil {
+		return "", 0, err
+	}
+	memPath := fmt.Sprintf("/orgs/%s/members/%s", escOrg, escUser)
 	mStatus, _, mBody, err := g.do(ctx, http.MethodGet, memPath, token, nil)
 	if err != nil {
 		return "", 0, err
@@ -352,7 +419,7 @@ func (g *GitHubClient) InviteOrgMember(ctx context.Context, token, org, username
 		return "", 0, parseGitHubError(mStatus, mBody)
 	}
 
-	uPath := fmt.Sprintf("/users/%s", url.PathEscape(username))
+	uPath := fmt.Sprintf("/users/%s", escUser)
 	uStatus, _, uBody, err := g.do(ctx, http.MethodGet, uPath, token, nil)
 	if err != nil {
 		return "", 0, err
@@ -377,7 +444,7 @@ func (g *GitHubClient) InviteOrgMember(ctx context.Context, token, org, username
 	if len(teamIDs) > 0 {
 		payload["team_ids"] = teamIDs
 	}
-	invPath := fmt.Sprintf("/orgs/%s/invitations", url.PathEscape(org))
+	invPath := fmt.Sprintf("/orgs/%s/invitations", escOrg)
 	iStatus, _, iBody, err := g.do(ctx, http.MethodPost, invPath, token, payload)
 	if err != nil {
 		return "", userResp.ID, err
@@ -399,7 +466,15 @@ func (g *GitHubClient) InviteOrgMember(ctx context.Context, token, org, username
 
 // RemoveOrgMember removes username from org and cancels any pending org invitation.
 func (g *GitHubClient) RemoveOrgMember(ctx context.Context, token, org, username string) error {
-	path := fmt.Sprintf("/orgs/%s/memberships/%s", url.PathEscape(org), url.PathEscape(username))
+	escOrg, err := escapeGitHubSegment("org", org)
+	if err != nil {
+		return err
+	}
+	escUser, err := escapeGitHubSegment("username", username)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/orgs/%s/memberships/%s", escOrg, escUser)
 	status, _, body, err := g.do(ctx, http.MethodDelete, path, token, nil)
 	if err != nil {
 		return err
@@ -407,7 +482,7 @@ func (g *GitHubClient) RemoveOrgMember(ctx context.Context, token, org, username
 	if status >= 400 && status != http.StatusNotFound {
 		return parseGitHubError(status, body)
 	}
-	invPath := fmt.Sprintf("/orgs/%s/invitations?per_page=100", url.PathEscape(org))
+	invPath := fmt.Sprintf("/orgs/%s/invitations?per_page=100", escOrg)
 	iStatus, _, iBody, err := g.do(ctx, http.MethodGet, invPath, token, nil)
 	if err != nil {
 		return err
@@ -420,7 +495,7 @@ func (g *GitHubClient) RemoveOrgMember(ctx context.Context, token, org, username
 		if json.Unmarshal(iBody, &invs) == nil {
 			for _, inv := range invs {
 				if strings.EqualFold(inv.Login, username) {
-					delPath := fmt.Sprintf("/orgs/%s/invitations/%d", url.PathEscape(org), inv.ID)
+					delPath := fmt.Sprintf("/orgs/%s/invitations/%d", escOrg, inv.ID)
 					dStatus, _, dBody, dErr := g.do(ctx, http.MethodDelete, delPath, token, nil)
 					if dErr != nil {
 						return dErr

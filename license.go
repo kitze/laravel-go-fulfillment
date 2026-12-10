@@ -177,15 +177,14 @@ func ParseLicenseKeyList(raw json.RawMessage) []string {
 
 // HashClientIP produces a privacy-preserving HMAC-SHA256 hash of a client IP address
 // suitable for storing alongside license activations.
+// Returns "" (fails closed) when rawIP or secret is empty.
 func HashClientIP(rawIP, secret string) string {
 	ip := strings.TrimSpace(rawIP)
-	if ip == "" {
+	sec := strings.TrimSpace(secret)
+	if ip == "" || sec == "" {
 		return ""
 	}
-	if strings.TrimSpace(secret) == "" {
-		secret = "fulfillment-ip-hash"
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
+	mac := hmac.New(sha256.New, []byte(sec))
 	mac.Write([]byte(ip))
 	return "hmac:" + hex.EncodeToString(mac.Sum(nil))[:32]
 }
@@ -200,10 +199,17 @@ func activeActivations(list []LicenseActivationRecord) []LicenseActivationRecord
 	return out
 }
 
-func randomHexID(nBytes int) string {
+var randReader io.Reader = rand.Reader
+
+func randomHexID(nBytes int) (string, error) {
+	if nBytes <= 0 {
+		return "", errors.New("fulfillment: randomHexID length must be positive")
+	}
 	buf := make([]byte, nBytes)
-	_, _ = rand.Read(buf)
-	return hex.EncodeToString(buf)
+	if _, err := io.ReadFull(randReader, buf); err != nil {
+		return "", fmt.Errorf("fulfillment: generate random ID: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
 }
 
 // MemoryLicenseKeyStore is a thread-safe in-memory implementation of LicenseKeyStore
@@ -263,13 +269,22 @@ func (s *MemoryLicenseKeyStore) AddPoolKeys(_ context.Context, benefitID string,
 	}
 
 	now := time.Now().UTC()
-	added := 0
+	cleaned := make([]string, 0, len(keys))
+	ids := make([]string, 0, len(keys))
 	for _, raw := range keys {
 		k := strings.TrimSpace(raw)
 		if k == "" {
 			continue
 		}
-		id := "lk_" + randomHexID(12)
+		hexID, err := randomHexID(12)
+		if err != nil {
+			return 0, err
+		}
+		cleaned = append(cleaned, k)
+		ids = append(ids, "lk_"+hexID)
+	}
+	for i, k := range cleaned {
+		id := ids[i]
 		s.byID[id] = &LicenseKeyRecord{
 			ID:              id,
 			BenefitID:       benefitID,
@@ -282,9 +297,8 @@ func (s *MemoryLicenseKeyStore) AddPoolKeys(_ context.Context, benefitID string,
 		}
 		s.byKey[k] = id
 		s.order = append(s.order, id)
-		added++
 	}
-	return added, nil
+	return len(cleaned), nil
 }
 
 func (s *MemoryLicenseKeyStore) ClaimAvailableKey(_ context.Context, benefitID, orderID string, activationLimit int, expiresAt *time.Time) (*LicenseKeyRecord, error) {
@@ -321,7 +335,11 @@ func (s *MemoryLicenseKeyStore) CreateAssignedKey(_ context.Context, benefitID, 
 		return nil, ErrKeyAlreadyExists
 	}
 	now := time.Now().UTC()
-	id := "lk_" + randomHexID(12)
+	hexID, err := randomHexID(12)
+	if err != nil {
+		return nil, err
+	}
+	id := "lk_" + hexID
 	rec := &LicenseKeyRecord{
 		ID:                id,
 		BenefitID:         benefitID,
@@ -371,7 +389,11 @@ func (s *MemoryLicenseKeyStore) AssignOrCreateWebhookKey(_ context.Context, bene
 		return cloneLicenseRecord(rec), nil
 	}
 
-	id := "lk_" + randomHexID(12)
+	hexID, err := randomHexID(12)
+	if err != nil {
+		return nil, err
+	}
+	id := "lk_" + hexID
 	rec := &LicenseKeyRecord{
 		ID:                id,
 		BenefitID:         benefitID,
@@ -458,8 +480,12 @@ func (s *MemoryLicenseKeyStore) ActivateDevice(_ context.Context, key, instanceI
 		return false, 0, "Activation limit reached", nil
 	}
 
+	actHex, err := randomHexID(12)
+	if err != nil {
+		return false, 0, "", err
+	}
 	rec.Activations = append(rec.Activations, LicenseActivationRecord{
-		ID:           "act_" + randomHexID(12),
+		ID:           "act_" + actHex,
 		InstanceID:   instanceID,
 		InstanceName: instanceName,
 		IPAddress:    ipHash,
