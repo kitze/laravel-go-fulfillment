@@ -82,7 +82,7 @@ func (e *Engine) serverTokenAllowedForTargets(targets []NormalizedGitHubTarget) 
 	return true
 }
 
-func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentContext, targets []NormalizedGitHubTarget) []CredentialCandidate {
+func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentContext, targets []NormalizedGitHubTarget) ([]CredentialCandidate, error) {
 	var out []CredentialCandidate
 	add := func(src, tok string) {
 		tok = strings.TrimSpace(tok)
@@ -98,6 +98,7 @@ func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentC
 	}
 
 	add("context", fctx.GitHubAccessToken)
+	var credLookupErr error
 	if e.Credentials != nil && strings.TrimSpace(fctx.SellerUserID) != "" {
 		if creds, err := e.Credentials.ListGitHubCredentials(ctx, fctx.SellerUserID); err == nil {
 			for _, c := range creds {
@@ -107,6 +108,8 @@ func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentC
 				}
 				add(src, c.Token)
 			}
+		} else {
+			credLookupErr = err
 		}
 	}
 	if e.serverTokenAllowedForTargets(targets) {
@@ -116,7 +119,7 @@ func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentC
 		}
 		add("fulfillment-token", serverTok)
 	}
-	return out
+	return out, credLookupErr
 }
 
 // ResolveRepoAdminCredential runs a live GitHub admin preflight check across
@@ -124,9 +127,17 @@ func (e *Engine) listCredentialCandidates(ctx context.Context, fctx FulfillmentC
 // server GITHUB_FULFILLMENT_TOKEN when all target owners are in AllowedServerTokenOwners)
 // for every unique repo and organization target.
 func (e *Engine) ResolveRepoAdminCredential(ctx context.Context, fctx FulfillmentContext, targets []NormalizedGitHubTarget) (token string, source string, errMsg string) {
-	candidates := e.listCredentialCandidates(ctx, fctx, targets)
+	token, source, errMsg, _ = e.resolveRepoAdminCredential(ctx, fctx, targets)
+	return token, source, errMsg
+}
+
+func (e *Engine) resolveRepoAdminCredential(ctx context.Context, fctx FulfillmentContext, targets []NormalizedGitHubTarget) (token string, source string, errMsg string, retryable bool) {
+	candidates, credLookupErr := e.listCredentialCandidates(ctx, fctx, targets)
 	if len(candidates) == 0 {
-		return "", "", "No seller GitHub credential: seller must connect GitHub or configure an allowed owner for GITHUB_FULFILLMENT_TOKEN"
+		if credLookupErr != nil {
+			return "", "", fmt.Sprintf("Failed to load seller GitHub credentials: %s", credLookupErr.Error()), true
+		}
+		return "", "", "No seller GitHub credential: seller must connect GitHub or configure an allowed owner for GITHUB_FULFILLMENT_TOKEN", false
 	}
 
 	seen := make(map[string]bool)
@@ -146,6 +157,7 @@ func (e *Engine) ResolveRepoAdminCredential(ctx context.Context, fctx Fulfillmen
 
 	gh := e.githubClient()
 	var failures []string
+	transient := credLookupErr != nil
 	for _, cand := range candidates {
 		failure := ""
 		for _, target := range unique {
@@ -157,10 +169,14 @@ func (e *Engine) ResolveRepoAdminCredential(ctx context.Context, fctx Fulfillmen
 				res, err = gh.CheckRepoAdmin(ctx, cand.Token, target.Owner, target.Repo)
 			}
 			if err != nil {
+				transient = true
 				failure = fmt.Sprintf("%s: %s", cand.Source, err.Error())
 				break
 			}
 			if !res.OK {
+				if res.Status == http.StatusRequestTimeout || res.Status == http.StatusTooManyRequests || res.Status >= http.StatusInternalServerError {
+					transient = true
+				}
 				label := fmt.Sprintf("%s/%s", target.Owner, target.Repo)
 				if target.Kind == "organization" {
 					label = "org " + target.Owner
@@ -178,7 +194,7 @@ func (e *Engine) ResolveRepoAdminCredential(ctx context.Context, fctx Fulfillmen
 			}
 		}
 		if failure == "" {
-			return cand.Token, cand.Source, ""
+			return cand.Token, cand.Source, "", false
 		}
 		failures = append(failures, failure)
 	}
@@ -189,7 +205,7 @@ func (e *Engine) ResolveRepoAdminCredential(ctx context.Context, fctx Fulfillmen
 		orgWord = "organization "
 		guidance = "Set GITHUB_FULFILLMENT_TOKEN with Organization Members (Read and write) permission (fine-grained PAT) or admin:org scope (classic PAT)."
 	}
-	return "", "", fmt.Sprintf("Seller GitHub credential lacks %sadmin access (%s). %s", orgWord, strings.Join(failures, "; "), guidance)
+	return "", "", fmt.Sprintf("Seller GitHub credential lacks %sadmin access (%s). %s", orgWord, strings.Join(failures, "; "), guidance), transient
 }
 
 // FulfillBenefit dispatches a single benefit grant to its type-specific fulfiller.
@@ -310,9 +326,9 @@ func (e *Engine) fulfillRepo(ctx context.Context, grant GrantRecord, cfg RepoBen
 		targets = append(targets, NormalizeGitHubTarget(r, linked))
 	}
 
-	token, _, credErr := e.ResolveRepoAdminCredential(ctx, fctx, targets)
+	token, _, credErr, credRetryable := e.resolveRepoAdminCredential(ctx, fctx, targets)
 	if credErr != "" {
-		return FulfillmentResult{Success: false, Error: credErr, Retryable: false}
+		return FulfillmentResult{Success: false, Error: credErr, Retryable: credRetryable}
 	}
 
 	gh := e.githubClient()
@@ -606,12 +622,18 @@ func (e *Engine) fulfillDiscord(ctx context.Context, grant GrantRecord, cfg Disc
 		RolesAssigned: []string{},
 	}
 	discordUserID := strings.TrimSpace(grant.BuyerDiscordID)
+	inServer := false
+	var memberErr error
+	var roleErrs []string
 	if discordUserID != "" {
 		data.DiscordUserID = discordUserID
-		if e.Discord.CheckUserInServer(ctx, cfg.ServerID, discordUserID) {
+		inServer, memberErr = e.Discord.checkUserInServerErr(ctx, cfg.ServerID, discordUserID)
+		if memberErr == nil && inServer {
 			for _, roleID := range cfg.Roles {
-				if e.Discord.AssignRole(ctx, cfg.ServerID, discordUserID, roleID) {
+				if err := e.Discord.assignRoleErr(ctx, cfg.ServerID, discordUserID, roleID); err == nil {
 					data.RolesAssigned = append(data.RolesAssigned, roleID)
+				} else {
+					roleErrs = append(roleErrs, err.Error())
 				}
 			}
 			if cfg.WelcomeMessage != "" {
@@ -619,16 +641,42 @@ func (e *Engine) fulfillDiscord(ctx context.Context, grant GrantRecord, cfg Disc
 			}
 		}
 	}
+	var inviteErr error
 	if cfg.InviteChannelID != "" {
-		if invURL, err := e.Discord.CreateInvite(ctx, cfg.InviteChannelID); err == nil && invURL != "" {
+		invURL, err := e.Discord.CreateInvite(ctx, cfg.InviteChannelID)
+		if err == nil && invURL != "" {
 			data.InviteURL = invURL
 			parts := strings.Split(invURL, "/")
 			data.InviteCode = parts[len(parts)-1]
 			data.InviteCreatedAt = e.nowTime().Format(time.RFC3339Nano)
+		} else if err != nil {
+			inviteErr = err
 		}
 	}
-	if data.InviteURL == "" && len(data.RolesAssigned) == 0 && discordUserID == "" {
-		return FulfillmentResult{Success: false, Error: "Could not create invite and user has not linked Discord", Retryable: true}
+	if len(roleErrs) > 0 {
+		return FulfillmentResult{
+			Success:   false,
+			Error:     fmt.Sprintf("Failed to assign %d of %d Discord roles: %s", len(roleErrs), len(cfg.Roles), strings.Join(roleErrs, "; ")),
+			Retryable: true,
+			Data:      data,
+		}
+	}
+	if memberErr != nil {
+		return FulfillmentResult{
+			Success:   false,
+			Error:     memberErr.Error(),
+			Retryable: true,
+			Data:      data,
+		}
+	}
+	if data.InviteURL == "" && !inServer {
+		msg := "Could not create invite and user is not in Discord server"
+		if discordUserID == "" {
+			msg = "Could not create invite and user has not linked Discord"
+		} else if inviteErr != nil {
+			msg = inviteErr.Error()
+		}
+		return FulfillmentResult{Success: false, Error: msg, Retryable: true, Data: data}
 	}
 	return FulfillmentResult{Success: true, Data: data}
 }
@@ -691,9 +739,6 @@ func (e *Engine) fulfillLicenseKey(ctx context.Context, grant GrantRecord, cfg L
 	case "generated":
 		if cfg.Generation == nil {
 			return FulfillmentResult{Success: false, Error: "Key generation not configured", Retryable: false}
-		}
-		if len(cfg.Generation.Charset) == 0 {
-			return FulfillmentResult{Success: false, Error: "Key generation charset is empty", Retryable: false}
 		}
 		for attempt := 0; attempt < 5; attempt++ {
 			candidate, err := GenerateRandomKey(cfg.Generation.Pattern, cfg.Generation.Charset, cfg.Generation.Prefix)
@@ -763,11 +808,23 @@ func (e *Engine) fetchLicenseKeyWebhook(ctx context.Context, grant GrantRecord, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Sprintf("Webhook returned %d", resp.StatusCode), resp.StatusCode >= 500
+		retryable := resp.StatusCode == http.StatusRequestTimeout ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= http.StatusInternalServerError
+		return nil, fmt.Sprintf("Webhook returned %d", resp.StatusCode), retryable
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const maxWebhookBody = 1 << 20
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWebhookBody+1))
+	if readErr != nil {
+		return nil, "Failed to read webhook response", true
+	}
+	if len(body) > maxWebhookBody {
+		return nil, "Webhook response exceeded size limit", false
+	}
 	var parsed map[string]any
-	if json.Unmarshal(body, &parsed) != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if dec.Decode(&parsed) != nil {
 		return nil, "Webhook did not return a key", false
 	}
 	key := readJSONKeyString(parsed, "key")
@@ -791,6 +848,21 @@ func readJSONKeyString(m map[string]any, field string) string {
 	switch v := m[field].(type) {
 	case string:
 		return strings.TrimSpace(v)
+	case json.Number:
+		s := strings.TrimSpace(v.String())
+		if s == "" {
+			return ""
+		}
+		if strings.ContainsAny(s, ".eE") {
+			return ""
+		}
+		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return s
+		}
+		if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return s
+		}
+		return ""
 	case float64:
 		return strconv.FormatInt(int64(v), 10)
 	case int64:

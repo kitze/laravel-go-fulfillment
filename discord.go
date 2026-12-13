@@ -89,16 +89,40 @@ func (d *DiscordClient) CreateInvite(ctx context.Context, channelID string) (str
 
 // CheckUserInServer reports whether userID is currently a member of guild serverID.
 func (d *DiscordClient) CheckUserInServer(ctx context.Context, serverID, userID string) bool {
+	inServer, err := d.checkUserInServerErr(ctx, serverID, userID)
+	return err == nil && inServer
+}
+
+func (d *DiscordClient) checkUserInServerErr(ctx context.Context, serverID, userID string) (bool, error) {
 	path := fmt.Sprintf("/guilds/%s/members/%s", url.PathEscape(serverID), url.PathEscape(userID))
-	status, _, err := d.do(ctx, http.MethodGet, path, nil)
-	return err == nil && status >= 200 && status < 300
+	status, body, err := d.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return false, err
+	}
+	if status >= 200 && status < 300 {
+		return true, nil
+	}
+	if status == http.StatusNotFound {
+		return false, nil
+	}
+	return false, fmt.Errorf("fulfillment: discord member lookup failed: HTTP %d: %s", status, string(body))
 }
 
 // AssignRole adds roleID to userID in guild serverID.
 func (d *DiscordClient) AssignRole(ctx context.Context, serverID, userID, roleID string) bool {
+	return d.assignRoleErr(ctx, serverID, userID, roleID) == nil
+}
+
+func (d *DiscordClient) assignRoleErr(ctx context.Context, serverID, userID, roleID string) error {
 	path := fmt.Sprintf("/guilds/%s/members/%s/roles/%s", url.PathEscape(serverID), url.PathEscape(userID), url.PathEscape(roleID))
-	status, _, err := d.do(ctx, http.MethodPut, path, nil)
-	return err == nil && (status == http.StatusNoContent || (status >= 200 && status < 300))
+	status, body, err := d.do(ctx, http.MethodPut, path, nil)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNoContent || (status >= 200 && status < 300) {
+		return nil
+	}
+	return fmt.Errorf("fulfillment: discord role %s assignment failed: HTTP %d: %s", roleID, status, string(body))
 }
 
 // RemoveRole removes roleID from userID in guild serverID.

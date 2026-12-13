@@ -355,34 +355,63 @@ func (g *GitHubClient) RemoveRepoCollaborator(ctx context.Context, token, owner,
 	if status >= 400 && status != http.StatusNotFound {
 		return parseGitHubError(status, body)
 	}
-	invPath := fmt.Sprintf("/repos/%s/%s/invitations?per_page=100", escOwner, escRepo)
-	iStatus, _, iBody, err := g.do(ctx, http.MethodGet, invPath, token, nil)
-	if err != nil {
-		return err
-	}
-	if iStatus >= 200 && iStatus < 300 {
+	var invIDs []int64
+	for page := 1; page <= 100; page++ {
+		invPath := fmt.Sprintf("/repos/%s/%s/invitations?per_page=100&page=%d", escOwner, escRepo, page)
+		iStatus, iHdr, iBody, err := g.do(ctx, http.MethodGet, invPath, token, nil)
+		if err != nil {
+			return err
+		}
+		if iStatus == http.StatusNotFound {
+			break
+		}
+		if iStatus < 200 || iStatus >= 300 {
+			return parseGitHubError(iStatus, iBody)
+		}
 		var invitations []struct {
 			ID      int64 `json:"id"`
 			Invitee *struct {
 				Login string `json:"login"`
 			} `json:"invitee"`
 		}
-		if json.Unmarshal(iBody, &invitations) == nil {
-			for _, inv := range invitations {
-				if inv.Invitee != nil && strings.EqualFold(inv.Invitee.Login, username) {
-					delPath := fmt.Sprintf("/repos/%s/%s/invitations/%d", escOwner, escRepo, inv.ID)
-					dStatus, _, dBody, dErr := g.do(ctx, http.MethodDelete, delPath, token, nil)
-					if dErr != nil {
-						return dErr
-					}
-					if dStatus >= 400 && dStatus != http.StatusNotFound {
-						return parseGitHubError(dStatus, dBody)
-					}
-				}
+		if err := json.Unmarshal(iBody, &invitations); err != nil {
+			return fmt.Errorf("fulfillment: decode repository invitations: %w", err)
+		}
+		for _, inv := range invitations {
+			if inv.Invitee != nil && strings.EqualFold(inv.Invitee.Login, username) {
+				invIDs = append(invIDs, inv.ID)
 			}
+		}
+		if !hasNextLink(iHdr.Get("Link")) && len(invitations) < 100 {
+			break
+		}
+		if len(invitations) == 0 {
+			break
+		}
+	}
+	for _, id := range invIDs {
+		delPath := fmt.Sprintf("/repos/%s/%s/invitations/%d", escOwner, escRepo, id)
+		dStatus, _, dBody, dErr := g.do(ctx, http.MethodDelete, delPath, token, nil)
+		if dErr != nil {
+			return dErr
+		}
+		if dStatus >= 400 && dStatus != http.StatusNotFound {
+			return parseGitHubError(dStatus, dBody)
 		}
 	}
 	return nil
+}
+
+func hasNextLink(linkHeader string) bool {
+	if linkHeader == "" {
+		return false
+	}
+	for _, part := range strings.Split(linkHeader, ",") {
+		if strings.Contains(part, `rel="next"`) {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -482,29 +511,46 @@ func (g *GitHubClient) RemoveOrgMember(ctx context.Context, token, org, username
 	if status >= 400 && status != http.StatusNotFound {
 		return parseGitHubError(status, body)
 	}
-	invPath := fmt.Sprintf("/orgs/%s/invitations?per_page=100", escOrg)
-	iStatus, _, iBody, err := g.do(ctx, http.MethodGet, invPath, token, nil)
-	if err != nil {
-		return err
-	}
-	if iStatus >= 200 && iStatus < 300 {
+	var invIDs []int64
+	for page := 1; page <= 100; page++ {
+		invPath := fmt.Sprintf("/orgs/%s/invitations?per_page=100&page=%d", escOrg, page)
+		iStatus, iHdr, iBody, err := g.do(ctx, http.MethodGet, invPath, token, nil)
+		if err != nil {
+			return err
+		}
+		if iStatus == http.StatusNotFound {
+			break
+		}
+		if iStatus < 200 || iStatus >= 300 {
+			return parseGitHubError(iStatus, iBody)
+		}
 		var invs []struct {
 			ID    int64  `json:"id"`
 			Login string `json:"login"`
 		}
-		if json.Unmarshal(iBody, &invs) == nil {
-			for _, inv := range invs {
-				if strings.EqualFold(inv.Login, username) {
-					delPath := fmt.Sprintf("/orgs/%s/invitations/%d", escOrg, inv.ID)
-					dStatus, _, dBody, dErr := g.do(ctx, http.MethodDelete, delPath, token, nil)
-					if dErr != nil {
-						return dErr
-					}
-					if dStatus >= 400 && dStatus != http.StatusNotFound {
-						return parseGitHubError(dStatus, dBody)
-					}
-				}
+		if err := json.Unmarshal(iBody, &invs); err != nil {
+			return fmt.Errorf("fulfillment: decode organization invitations: %w", err)
+		}
+		for _, inv := range invs {
+			if strings.EqualFold(inv.Login, username) {
+				invIDs = append(invIDs, inv.ID)
 			}
+		}
+		if !hasNextLink(iHdr.Get("Link")) && len(invs) < 100 {
+			break
+		}
+		if len(invs) == 0 {
+			break
+		}
+	}
+	for _, id := range invIDs {
+		delPath := fmt.Sprintf("/orgs/%s/invitations/%d", escOrg, id)
+		dStatus, _, dBody, dErr := g.do(ctx, http.MethodDelete, delPath, token, nil)
+		if dErr != nil {
+			return dErr
+		}
+		if dStatus >= 400 && dStatus != http.StatusNotFound {
+			return parseGitHubError(dStatus, dBody)
 		}
 	}
 	return nil

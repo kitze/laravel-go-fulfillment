@@ -305,6 +305,15 @@ func (s *MemoryLicenseKeyStore) ClaimAvailableKey(_ context.Context, benefitID, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if orderID != "" {
+		for _, id := range s.order {
+			rec := s.byID[id]
+			if rec != nil && rec.BenefitID == benefitID && rec.Status == LicenseStatusAssigned && rec.AssignedToOrderID == orderID {
+				return cloneLicenseRecord(rec), nil
+			}
+		}
+	}
+
 	now := time.Now().UTC()
 	for _, id := range s.order {
 		rec := s.byID[id]
@@ -676,10 +685,11 @@ func NewLicenseValidateWebHandler(eng *Engine) web.Handler {
 			return resp
 		}
 		var key, instanceID string
-		if r.Method == http.MethodGet {
+		switch r.Method {
+		case http.MethodGet:
 			key = r.URL.Query().Get("key")
 			instanceID = r.URL.Query().Get("instance_id")
-		} else {
+		case http.MethodPost:
 			raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			if err != nil {
 				resp := web.JSON(map[string]any{
@@ -701,6 +711,10 @@ func NewLicenseValidateWebHandler(eng *Engine) web.Handler {
 			}
 			key, _ = body.Key.(string)
 			instanceID, _ = body.InstanceID.(string)
+		default:
+			resp := web.NoContent().WithStatus(http.StatusMethodNotAllowed)
+			setLicenseCORS(resp.Header)
+			return resp
 		}
 		status, payload := buildLicenseValidatePayload(r.Context(), eng, key, instanceID)
 		resp := web.JSON(payload).WithStatus(status)

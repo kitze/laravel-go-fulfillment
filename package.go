@@ -2,6 +2,7 @@ package fulfillment
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -82,8 +83,8 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		GitHubFulfillmentToken:   env.String("GITHUB_FULFILLMENT_TOKEN", ""),
 		AllowedServerTokenOwners: parseCommaList(env.String("GITHUB_FULFILLMENT_ALLOWED_OWNERS", "")),
 		GitHubAPIBaseURL:         env.String("GITHUB_API_BASE_URL", ""),
-		DiscordBotToken:        env.String("DISCORD_BOT_TOKEN", ""),
-		DiscordAPIBaseURL:      env.String("DISCORD_API_BASE_URL", ""),
+		DiscordBotToken:          env.String("DISCORD_BOT_TOKEN", ""),
+		DiscordAPIBaseURL:        env.String("DISCORD_API_BASE_URL", ""),
 		Claim: ClaimConfig{
 			Secret: firstNonEmpty(
 				env.String("FULFILLMENT_CLAIM_SECRET", ""),
@@ -135,6 +136,10 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		AllowedServerTokenOwners: cfg.AllowedServerTokenOwners,
 		HTTPClient:               hc,
 		OnDeliveryFailure:        cfg.OnDeliveryFailure,
+	}
+
+	if cfg.MountClaimRoutes && (cfg.ClaimStore == nil || cfg.ClaimIdentity == nil) {
+		return errors.New("fulfillment: MountClaimRoutes requires both ClaimStore and ClaimIdentity")
 	}
 
 	p.cfg = cfg

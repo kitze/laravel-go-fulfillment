@@ -38,6 +38,8 @@ var (
 
 	// ErrOrderNotFound indicates an order does not exist in ClaimStore.
 	ErrOrderNotFound = errors.New("fulfillment: order not found")
+	// ErrGrantNotFound indicates a grant does not exist within the locked order.
+	ErrGrantNotFound = errors.New("fulfillment: grant not found")
 )
 
 // ClaimConfig configures HMAC bearer purchase claim tokens, cookie issuance,
@@ -351,7 +353,7 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 	var acceptedAt *string
 	if claim != nil && claim.AgreementAcceptedAt != nil {
 		acceptedAt = claim.AgreementAcceptedAt
-	} else if strings.TrimSpace(ord1.AgreementText) != "" {
+	} else if strings.TrimSpace(ord1.AgreementText) != "" && req.AcceptedAgreement {
 		s := now.Format(time.RFC3339Nano)
 		acceptedAt = &s
 	}
@@ -384,7 +386,9 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx2.Rollback(ctx)
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = tx2.Rollback(cleanupCtx)
 		}
 	}()
 
@@ -398,7 +402,10 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 	}
 
 	fulfilledRepos, err := tx2.ListFulfilledRepoGrants(ctx)
-	if err == nil && len(fulfilledRepos) > 0 {
+	if err != nil {
+		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
+	}
+	if len(fulfilledRepos) > 0 {
 		var staleIDs []string
 		for _, g := range fulfilledRepos {
 			if RepoGrantNeedsRefresh(g.FulfillmentData, now) {
@@ -602,7 +609,13 @@ func (h *ClaimHandler) handleClaimRequest(r *http.Request, orderID string) Claim
 	acceptedAgreement, _ := input.AcceptedAgreement.(bool)
 
 	meta, err := h.Store.GetOrderMetadata(r.Context(), orderID)
-	if err != nil || !HasPurchaseAccessWithConfig(r, orderID, meta, ident.UserID, h.Config) {
+	if err != nil {
+		if errors.Is(err, ErrOrderNotFound) {
+			return ClaimOutcome{Status: http.StatusForbidden, Error: "Use your purchase email's access link."}
+		}
+		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
+	}
+	if !HasPurchaseAccessWithConfig(r, orderID, meta, ident.UserID, h.Config) {
 		return ClaimOutcome{Status: http.StatusForbidden, Error: "Use your purchase email's access link."}
 	}
 	if strings.TrimSpace(ident.GithubUsername) == "" {
@@ -648,10 +661,89 @@ func (h *ClaimHandler) ClaimWebHandler() web.Handler {
 
 // --- Thread-Safe In-Memory ClaimStore (Simulates Per-Order FOR UPDATE Row Locks) ---
 
+func cloneRawJSON(in json.RawMessage) json.RawMessage {
+	if in == nil {
+		return nil
+	}
+	cp := make(json.RawMessage, len(in))
+	copy(cp, in)
+	return cp
+}
+
+func cloneLinkedRepo(in *LinkedRepoContext) *LinkedRepoContext {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
+func cloneStringPtr(in *string) *string {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
+func cloneTimePtr(in *time.Time) *time.Time {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
+func cloneOrderSnapshot(in ClaimOrderSnapshot) ClaimOrderSnapshot {
+	cp := in
+	cp.Metadata = cloneRawJSON(in.Metadata)
+	cp.LinkedRepo = cloneLinkedRepo(in.LinkedRepo)
+	return cp
+}
+
+func cloneGrantRecord(in GrantRecord) GrantRecord {
+	cp := in
+	cp.FulfillmentData = cloneRawJSON(in.FulfillmentData)
+	cp.LastError = cloneStringPtr(in.LastError)
+	cp.ExpiresAt = cloneTimePtr(in.ExpiresAt)
+	cp.RevokedAt = cloneTimePtr(in.RevokedAt)
+	cp.BenefitConfig = cloneRawJSON(in.BenefitConfig)
+	cp.OrderMetadata = cloneRawJSON(in.OrderMetadata)
+	cp.LinkedRepo = cloneLinkedRepo(in.LinkedRepo)
+	return cp
+}
+
 type memoryOrderRecord struct {
-	mu     sync.Mutex
+	lockCh chan struct{}
 	order  ClaimOrderSnapshot
 	grants []*GrantRecord
+}
+
+func newMemoryOrderRecord(order ClaimOrderSnapshot, grants []*GrantRecord) *memoryOrderRecord {
+	return &memoryOrderRecord{
+		lockCh: make(chan struct{}, 1),
+		order:  order,
+		grants: grants,
+	}
+}
+
+func (r *memoryOrderRecord) lock(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case r.lockCh <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *memoryOrderRecord) unlock() {
+	<-r.lockCh
 }
 
 // MemoryClaimStore is a thread-safe in-memory ClaimStore with per-order locking
@@ -677,17 +769,25 @@ func NewMemoryClaimStore() *MemoryClaimStore {
 
 // PutOrder seeds or replaces an order and its grants.
 func (s *MemoryClaimStore) PutOrder(order ClaimOrderSnapshot, grants []GrantRecord) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	clonedOrder := cloneOrderSnapshot(order)
 	copiedGrants := make([]*GrantRecord, len(grants))
 	for i := range grants {
-		g := grants[i]
+		g := cloneGrantRecord(grants[i])
 		copiedGrants[i] = &g
 	}
-	s.orders[order.OrderID] = &memoryOrderRecord{
-		order:  order,
-		grants: copiedGrants,
+	s.mu.Lock()
+	existing, ok := s.orders[order.OrderID]
+	if !ok {
+		s.orders[order.OrderID] = newMemoryOrderRecord(clonedOrder, copiedGrants)
+		s.mu.Unlock()
+		return
 	}
+	s.mu.Unlock()
+
+	_ = existing.lock(context.Background())
+	existing.order = clonedOrder
+	existing.grants = copiedGrants
+	existing.unlock()
 }
 
 // SetOrderStatus updates an order's status under its row lock (useful for simulating
@@ -699,9 +799,9 @@ func (s *MemoryClaimStore) SetOrderStatus(orderID, status string) bool {
 	if !ok {
 		return false
 	}
-	rec.mu.Lock()
+	_ = rec.lock(context.Background())
 	rec.order.Status = status
-	rec.mu.Unlock()
+	rec.unlock()
 	return true
 }
 
@@ -713,51 +813,64 @@ func (s *MemoryClaimStore) Snapshot(orderID string) (ClaimOrderSnapshot, []Grant
 	if !ok {
 		return ClaimOrderSnapshot{}, nil, false
 	}
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
+	_ = rec.lock(context.Background())
+	defer rec.unlock()
 	grants := make([]GrantRecord, len(rec.grants))
 	for i, g := range rec.grants {
-		grants[i] = *g
+		grants[i] = cloneGrantRecord(*g)
 	}
-	return rec.order, grants, true
+	return cloneOrderSnapshot(rec.order), grants, true
 }
 
-func (s *MemoryClaimStore) GetOrderMetadata(_ context.Context, orderID string) (json.RawMessage, error) {
+func (s *MemoryClaimStore) GetOrderMetadata(ctx context.Context, orderID string) (json.RawMessage, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.RLock()
 	rec, ok := s.orders[orderID]
 	s.mu.RUnlock()
 	if !ok {
 		return nil, ErrOrderNotFound
 	}
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	cp := make(json.RawMessage, len(rec.order.Metadata))
-	copy(cp, rec.order.Metadata)
-	return cp, nil
+	if err := rec.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer rec.unlock()
+	return cloneRawJSON(rec.order.Metadata), nil
 }
 
-func (s *MemoryClaimStore) BeginPhase1Lock(_ context.Context, orderID string) (ClaimPhase1Tx, error) {
+func (s *MemoryClaimStore) BeginPhase1Lock(ctx context.Context, orderID string) (ClaimPhase1Tx, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.RLock()
 	rec, ok := s.orders[orderID]
 	s.mu.RUnlock()
 	if !ok {
 		return nil, ErrOrderNotFound
 	}
-	rec.mu.Lock()
-	return &memoryPhase1Tx{rec: rec, origMeta: rec.order.Metadata}, nil
+	if err := rec.lock(ctx); err != nil {
+		return nil, err
+	}
+	return &memoryPhase1Tx{rec: rec, origMeta: cloneRawJSON(rec.order.Metadata)}, nil
 }
 
-func (s *MemoryClaimStore) BeginPhase2Lock(_ context.Context, orderID string) (ClaimPhase2Tx, error) {
+func (s *MemoryClaimStore) BeginPhase2Lock(ctx context.Context, orderID string) (ClaimPhase2Tx, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.RLock()
 	rec, ok := s.orders[orderID]
 	s.mu.RUnlock()
 	if !ok {
 		return nil, ErrOrderNotFound
 	}
-	rec.mu.Lock()
+	if err := rec.lock(ctx); err != nil {
+		return nil, err
+	}
 	origGrants := make([]GrantRecord, len(rec.grants))
 	for i, g := range rec.grants {
-		origGrants[i] = *g
+		origGrants[i] = cloneGrantRecord(*g)
 	}
 	return &memoryPhase2Tx{rec: rec, origGrants: origGrants, nowTime: s.nowTime}, nil
 }
@@ -769,29 +882,35 @@ type memoryPhase1Tx struct {
 	done     bool
 }
 
-func (tx *memoryPhase1Tx) Order() ClaimOrderSnapshot { return tx.rec.order }
-func (tx *memoryPhase1Tx) SaveClaimMetadata(_ context.Context, metadata json.RawMessage) error {
-	tx.nextMeta = metadata
+func (tx *memoryPhase1Tx) Order() ClaimOrderSnapshot { return cloneOrderSnapshot(tx.rec.order) }
+func (tx *memoryPhase1Tx) SaveClaimMetadata(ctx context.Context, metadata json.RawMessage) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	tx.nextMeta = cloneRawJSON(metadata)
 	return nil
 }
-func (tx *memoryPhase1Tx) Commit(_ context.Context) error {
+func (tx *memoryPhase1Tx) Commit(ctx context.Context) error {
 	if tx.done {
 		return nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if tx.nextMeta != nil {
-		tx.rec.order.Metadata = tx.nextMeta
+		tx.rec.order.Metadata = cloneRawJSON(tx.nextMeta)
 	}
 	tx.done = true
-	tx.rec.mu.Unlock()
+	tx.rec.unlock()
 	return nil
 }
 func (tx *memoryPhase1Tx) Rollback(_ context.Context) error {
 	if tx.done {
 		return nil
 	}
-	tx.rec.order.Metadata = tx.origMeta
+	tx.rec.order.Metadata = cloneRawJSON(tx.origMeta)
 	tx.done = true
-	tx.rec.mu.Unlock()
+	tx.rec.unlock()
 	return nil
 }
 
@@ -802,58 +921,75 @@ type memoryPhase2Tx struct {
 	done       bool
 }
 
-func (tx *memoryPhase2Tx) Order() ClaimOrderSnapshot { return tx.rec.order }
+func (tx *memoryPhase2Tx) Order() ClaimOrderSnapshot { return cloneOrderSnapshot(tx.rec.order) }
 
-func (tx *memoryPhase2Tx) ListFulfilledRepoGrants(_ context.Context) ([]GrantRecord, error) {
+func (tx *memoryPhase2Tx) ListFulfilledRepoGrants(ctx context.Context) ([]GrantRecord, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var out []GrantRecord
 	for _, g := range tx.rec.grants {
 		if g.Status == GrantStatusFulfilled && g.BenefitType == BenefitTypeRepo {
-			out = append(out, *g)
+			out = append(out, cloneGrantRecord(*g))
 		}
 	}
 	return out, nil
 }
 
-func (tx *memoryPhase2Tx) ResetGrantsToPending(_ context.Context, grantIDs []string) error {
+func (tx *memoryPhase2Tx) ResetGrantsToPending(ctx context.Context, grantIDs []string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	set := make(map[string]bool, len(grantIDs))
 	for _, id := range grantIDs {
 		set[id] = true
 	}
+	now := tx.nowTime()
 	for _, g := range tx.rec.grants {
 		if set[g.ID] && g.Status == GrantStatusFulfilled {
 			g.Status = GrantStatusPending
+			g.UpdatedAt = now
 		}
 	}
 	return nil
 }
 
-func (tx *memoryPhase2Tx) ListPendingOrFailedGrants(_ context.Context) ([]GrantRecord, error) {
+func (tx *memoryPhase2Tx) ListPendingOrFailedGrants(ctx context.Context) ([]GrantRecord, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var out []GrantRecord
 	for _, g := range tx.rec.grants {
 		if g.Status == GrantStatusPending || g.Status == GrantStatusFailed {
-			cp := *g
+			cp := cloneGrantRecord(*g)
 			cp.OrderStatus = tx.rec.order.Status
-			cp.OrderMetadata = tx.rec.order.Metadata
+			cp.OrderMetadata = cloneRawJSON(tx.rec.order.Metadata)
 			out = append(out, cp)
 		}
 	}
 	return out, nil
 }
 
-func (tx *memoryPhase2Tx) UpdateGrantFulfilled(_ context.Context, grantID string, data json.RawMessage) error {
+func (tx *memoryPhase2Tx) UpdateGrantFulfilled(ctx context.Context, grantID string, data json.RawMessage) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	for _, g := range tx.rec.grants {
 		if g.ID == grantID {
 			g.Status = GrantStatusFulfilled
 			g.LastError = nil
-			g.FulfillmentData = data
+			g.FulfillmentData = cloneRawJSON(data)
 			g.UpdatedAt = tx.nowTime()
 			return nil
 		}
 	}
-	return nil
+	return ErrGrantNotFound
 }
 
-func (tx *memoryPhase2Tx) UpdateGrantFailed(_ context.Context, grantID, status, errMsg string, data json.RawMessage) error {
+func (tx *memoryPhase2Tx) UpdateGrantFailed(ctx context.Context, grantID, status, errMsg string, data json.RawMessage) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	for _, g := range tx.rec.grants {
 		if g.ID == grantID {
 			g.Status = status
@@ -862,30 +998,36 @@ func (tx *memoryPhase2Tx) UpdateGrantFailed(_ context.Context, grantID, status, 
 			g.RetryCount++
 			g.UpdatedAt = tx.nowTime()
 			if len(data) > 0 {
-				g.FulfillmentData = data
+				g.FulfillmentData = cloneRawJSON(data)
 			}
 			return nil
 		}
 	}
-	return nil
+	return ErrGrantNotFound
 }
 
-func (tx *memoryPhase2Tx) CountUnfulfilledRepoGrants(_ context.Context) (int, error) {
+func (tx *memoryPhase2Tx) CountUnfulfilledRepoGrants(ctx context.Context) (int, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	count := 0
 	for _, g := range tx.rec.grants {
-		if g.BenefitType == BenefitTypeRepo && g.Status != GrantStatusFulfilled {
+		if g.BenefitType == BenefitTypeRepo && (g.Status == GrantStatusPending || g.Status == GrantStatusFailed) {
 			count++
 		}
 	}
 	return count, nil
 }
 
-func (tx *memoryPhase2Tx) Commit(_ context.Context) error {
+func (tx *memoryPhase2Tx) Commit(ctx context.Context) error {
 	if tx.done {
 		return nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	tx.done = true
-	tx.rec.mu.Unlock()
+	tx.rec.unlock()
 	return nil
 }
 
@@ -893,11 +1035,13 @@ func (tx *memoryPhase2Tx) Rollback(_ context.Context) error {
 	if tx.done {
 		return nil
 	}
+	restored := make([]*GrantRecord, len(tx.origGrants))
 	for i := range tx.origGrants {
-		cp := tx.origGrants[i]
-		tx.rec.grants[i] = &cp
+		cp := cloneGrantRecord(tx.origGrants[i])
+		restored[i] = &cp
 	}
+	tx.rec.grants = restored
 	tx.done = true
-	tx.rec.mu.Unlock()
+	tx.rec.unlock()
 	return nil
 }
