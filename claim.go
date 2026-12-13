@@ -314,7 +314,24 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 		}
 		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
 	}
+	committed1 := false
+	defer func() {
+		if !committed1 {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = tx1.Rollback(cleanupCtx)
+		}
+	}()
 	ord1 := tx1.Order()
+	var metaMap map[string]json.RawMessage
+	if len(ord1.Metadata) > 0 {
+		if err := json.Unmarshal(ord1.Metadata, &metaMap); err != nil {
+			return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
+		}
+	}
+	if metaMap == nil {
+		metaMap = make(map[string]json.RawMessage)
+	}
 	claimKey := h.Config.metadataKey()
 	claim := ReadPurchaseClaimByKey(ord1.Metadata, claimKey)
 	if claim == nil && claimKey != "perkzClaim" {
@@ -322,22 +339,15 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 	}
 
 	if strings.TrimSpace(ord1.AgreementText) != "" && claim == nil && !req.AcceptedAgreement {
-		_ = tx1.Rollback(ctx)
 		return ClaimOutcome{Status: http.StatusBadRequest, Error: "Accept the license terms before claiming access."}
 	}
 	if !CanClaimPurchase(ord1.Status, claim, req.UserID) {
-		_ = tx1.Rollback(ctx)
 		return ClaimOutcome{Status: http.StatusForbidden, Error: "This purchase is inactive or has already been claimed by another account."}
 	}
 	if claim != nil && !strings.EqualFold(claim.GithubUsername, req.GithubUsername) {
-		_ = tx1.Rollback(ctx)
 		return ClaimOutcome{Status: http.StatusForbidden, Error: "Use the GitHub account originally linked to this purchase."}
 	}
 
-	metaMap := make(map[string]any)
-	if len(ord1.Metadata) > 0 {
-		_ = json.Unmarshal(ord1.Metadata, &metaMap)
-	}
 	var acceptedAt *string
 	if claim != nil && claim.AgreementAcceptedAt != nil {
 		acceptedAt = claim.AgreementAcceptedAt
@@ -345,19 +355,26 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 		s := now.Format(time.RFC3339Nano)
 		acceptedAt = &s
 	}
-	metaMap[claimKey] = PurchaseClaim{
+	claimJSON, err := json.Marshal(PurchaseClaim{
 		UserID:              req.UserID,
 		GithubUsername:      req.GithubUsername,
 		AgreementAcceptedAt: acceptedAt,
+	})
+	if err != nil {
+		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
 	}
-	encodedMeta, _ := json.Marshal(metaMap)
+	metaMap[claimKey] = claimJSON
+	encodedMeta, err := json.Marshal(metaMap)
+	if err != nil {
+		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
+	}
 	if err := tx1.SaveClaimMetadata(ctx, encodedMeta); err != nil {
-		_ = tx1.Rollback(ctx)
 		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
 	}
 	if err := tx1.Commit(ctx); err != nil {
 		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
 	}
+	committed1 = true
 
 	// Phase 2: re-lock FOR UPDATE, refresh stale (>7d) / failed repo invites, and fulfill.
 	tx2, err := h.Store.BeginPhase2Lock(ctx, req.OrderID)
@@ -399,6 +416,8 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 	if err != nil {
 		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
 	}
+	hook := h.Engine.OnDeliveryFailure
+	var failureEvents []DeliveryFailureEvent
 	for _, g := range pending {
 		if g.OrderStatus != "" && g.OrderStatus != "completed" {
 			continue
@@ -436,8 +455,8 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 			if err := tx2.UpdateGrantFailed(ctx, g.ID, newStatus, res.Error, encoded); err != nil {
 				return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
 			}
-			if h.Engine.OnDeliveryFailure != nil {
-				h.Engine.OnDeliveryFailure(ctx, DeliveryFailureEvent{
+			if hook != nil {
+				failureEvents = append(failureEvents, DeliveryFailureEvent{
 					GrantID:   g.ID,
 					OrderID:   req.OrderID,
 					BenefitID: g.BenefitID,
@@ -457,6 +476,9 @@ func (h *ClaimHandler) ExecuteClaim(ctx context.Context, req ClaimRequest) Claim
 		return ClaimOutcome{Status: http.StatusInternalServerError, Error: "Could not complete your invitation. Please try again."}
 	}
 	committed = true
+	for _, ev := range failureEvents {
+		hook(ctx, ev)
+	}
 
 	if remaining > 0 {
 		return ClaimOutcome{
@@ -638,6 +660,14 @@ type memoryOrderRecord struct {
 type MemoryClaimStore struct {
 	mu     sync.RWMutex
 	orders map[string]*memoryOrderRecord
+	Now    func() time.Time
+}
+
+func (s *MemoryClaimStore) nowTime() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now().UTC()
 }
 
 // NewMemoryClaimStore initializes an empty MemoryClaimStore.
@@ -729,7 +759,7 @@ func (s *MemoryClaimStore) BeginPhase2Lock(_ context.Context, orderID string) (C
 	for i, g := range rec.grants {
 		origGrants[i] = *g
 	}
-	return &memoryPhase2Tx{rec: rec, origGrants: origGrants}, nil
+	return &memoryPhase2Tx{rec: rec, origGrants: origGrants, nowTime: s.nowTime}, nil
 }
 
 type memoryPhase1Tx struct {
@@ -768,6 +798,7 @@ func (tx *memoryPhase1Tx) Rollback(_ context.Context) error {
 type memoryPhase2Tx struct {
 	rec        *memoryOrderRecord
 	origGrants []GrantRecord
+	nowTime    func() time.Time
 	done       bool
 }
 
@@ -815,6 +846,7 @@ func (tx *memoryPhase2Tx) UpdateGrantFulfilled(_ context.Context, grantID string
 			g.Status = GrantStatusFulfilled
 			g.LastError = nil
 			g.FulfillmentData = data
+			g.UpdatedAt = tx.nowTime()
 			return nil
 		}
 	}
@@ -828,6 +860,7 @@ func (tx *memoryPhase2Tx) UpdateGrantFailed(_ context.Context, grantID, status, 
 			msg := errMsg
 			g.LastError = &msg
 			g.RetryCount++
+			g.UpdatedAt = tx.nowTime()
 			if len(data) > 0 {
 				g.FulfillmentData = data
 			}
